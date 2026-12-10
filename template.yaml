@@ -1,13 +1,33 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: 'Récepteur Webhook serverless'
 Transform: AWS::Serverless-2016-10-31
+
+Parameters:
+  SigningSecretParam:
+    Type: String
+    Default: /webhook-receiver/signing-secret
+    Description: Nom du paramètre SSM (SecureString) qui contient le secret de signature HMAC
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    Timeout: 10
+    MemorySize: 128
+    LoggingConfig:
+      LogFormat: JSON
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref EventsTable
+
 Resources:
   WebhookDLQ:
     Type: AWS::SQS::Queue
     Properties:
       MessageRetentionPeriod: 1209600
       SqsManagedSseEnabled: true
-  WebhookQueue:   
+
+  WebhookQueue:
     Type: AWS::SQS::Queue
     Properties:
       VisibilityTimeout: 60
@@ -15,22 +35,23 @@ Resources:
       RedrivePolicy:
         deadLetterTargetArn: !GetAtt WebhookDLQ.Arn
         maxReceiveCount: 3
-  DynamoDBTable:
+
+  EventsTable:
     Type: AWS::DynamoDB::Table
     Properties:
+      BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
-        - AttributeName: id
+        - AttributeName: event_id
           AttributeType: S
       KeySchema:
-        - AttributeName: id
+        - AttributeName: event_id
           KeyType: HASH
-      BillingMode: PAY_PER_REQUEST
       SSESpecification:
         SSEEnabled: true
       TimeToLiveSpecification:
         AttributeName: expires_at
         Enabled: true
-        
+
   PayloadsBucket:
     Type: AWS::S3::Bucket
     Properties:
@@ -66,3 +87,105 @@ Resources:
             Condition:
               Bool:
                 'aws:SecureTransport': 'false'
+
+  WebhookApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 10
+        ThrottlingRateLimit: 5
+
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: ingest.app.handler
+      Environment:
+        Variables:
+          QUEUE_URL: !Ref WebhookQueue
+          SECRET_PARAM_NAME: !Ref SigningSecretParam
+      Policies:
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt WebhookQueue.QueueName
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !GetAtt EventsTable.Arn
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SigningSecretParam}'
+      Events:
+        PostWebhook:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WebhookApi
+            Path: /webhooks
+            Method: POST
+
+  ProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: processor.app.handler
+      Environment:
+        Variables:
+          BUCKET_NAME: !Ref PayloadsBucket
+      Policies:
+        - SQSPollerPolicy:
+            QueueName: !GetAtt WebhookQueue.QueueName
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt EventsTable.Arn
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub '${PayloadsBucket.Arn}/*'
+      Events:
+        FromQueue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt WebhookQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+            ScalingConfig:
+              MaximumConcurrency: 5
+
+  StatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: status.app.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:GetItem
+              Resource: !GetAtt EventsTable.Arn
+      Events:
+        GetEvent:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WebhookApi
+            Path: /events/{event_id}
+            Method: GET
+
+  DLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Au moins un message est en quarantaine dans la DLQ
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt WebhookDLQ.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  WebhookEndpoint:
+    Description: URL de réception des webhooks
+    Value: !Sub 'https://${WebhookApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/webhooks'
